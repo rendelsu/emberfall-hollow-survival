@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberfall Hollow — a tiny survival game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #10131c; height: 100%; overflow: hidden; }
+  #wrap { display: flex; align-items: center; justify-content: center; height: 100vh; }
+  canvas { background: #7fae5a; box-shadow: 0 12px 48px rgba(0,0,0,.55); border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<script type="module">
+// Emberfall Hollow: a complete little survival game in one file.
+// Gather wood, stone and berries by day; build a campfire and barricades;
+// at night the gloomhounds come, and only firelight keeps them back.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 960, H = 540;
+const WORLD_W = 2400, WORLD_H = 1600;
+
+// Deterministic world generation so every run starts from the same hollow.
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(20261201);
+const rr = (a, b) => a + rand() * (b - a);
+
+const player = {
+  x: WORLD_W / 2, y: WORLD_H / 2, r: 14, speed: 165,
+  hp: 100, maxHp: 100, hunger: 100, maxHunger: 100,
+  face: 1, swing: 0, hurt: 0,
+};
+const inv = { wood: 0, stone: 0, berry: 0 };
+const stats = { gathered: 0, built: 0, nights: 0 };
+let day = 1;
+let clock = 0.30;              // 0..1 across a full day; 0.30 is mid-morning
+const DAY_LEN = 150;           // seconds per full day
+let state = 'title';           // title | play | over
+let message = '';
+let messageT = 0;
+let shake = 0;
+
+const trees = [], rocks = [], bushes = [], fires = [], walls = [], hounds = [], parts = [], floats = [];
+function scatter(list, n, make) {
+  for (let i = 0; i < n; i++) {
+    const x = rr(60, WORLD_W - 60), y = rr(60, WORLD_H - 60);
+    if (Math.hypot(x - player.x, y - player.y) < 120) continue;
+    list.push(make(x, y));
+  }
+}
+scatter(trees, 90, (x, y) => ({ x, y, r: rr(16, 24), hp: 3, sway: rr(0, 6.28) }));
+scatter(rocks, 46, (x, y) => ({ x, y, r: rr(12, 19), hp: 3, seed: rr(0, 9) }));
+scatter(bushes, 40, (x, y) => ({ x, y, r: 13, berries: 3, regrow: 0 }));
+const flowers = [];
+scatter(flowers, 130, (x, y) => ({ x, y, c: ['#ffd166', '#ef476f', '#f4f1de', '#c77dff'][Math.floor(rand() * 4)] }));
+
+const keys = {};
+let mouse = { x: W / 2, y: H / 2, down: false };
+addEventListener('keydown', (e) => {
+  keys[e.key.toLowerCase()] = true;
+  if (state === 'title' && (e.key === 'Enter' || e.key === ' ')) startGame();
+  if (state === 'over' && e.key.toLowerCase() === 'r') location.reload();
+  if (state === 'play') {
+    if (e.key.toLowerCase() === 'f') eatBerry();
+    if (e.key.toLowerCase() === 'c') buildFire();
+    if (e.key.toLowerCase() === 'b') buildWall();
+    if (e.key.toLowerCase() === 'e') gather();
+  }
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(e.key.toLowerCase())) e.preventDefault();
+});
+addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('mousemove', (e) => {
+  const r = cv.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+});
+cv.addEventListener('mousedown', () => {
+  mouse.down = true;
+  if (state === 'title') startGame();
+  else if (state === 'play') gather();
+});
+addEventListener('mouseup', () => { mouse.down = false; });
+
+function say(text) { message = text; messageT = 3.2; }
+function startGame() {
+  state = 'play';
+  say('Gather wood, stone and berries before dark. Click or press E.');
+}
+function cam() {
+  return {
+    x: Math.max(0, Math.min(WORLD_W - W, player.x - W / 2)),
+    y: Math.max(0, Math.min(WORLD_H - H, player.y - H / 2)),
+  };
+}
+function nearest(list, maxD) {
+  let best = null, bd = maxD;
+  for (const o of list) {
+    const d = Math.hypot(o.x - player.x, o.y - player.y) - (o.r || 0);
+    if (d < bd) { bd = d; best = o; }
+  }
+  return best;
+}
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    parts.push({ x, y, vx: rr(-70, 70), vy: rr(-90, 10), life: rr(0.3, 0.8), color, r: rr(2, 4.5) });
+  }
+}
+function floatText(x, y, text, color) {
+  floats.push({ x, y, text, color: color || '#fff', life: 1.1 });
+}
+function gather() {
+  if (player.swing > 0) return;
+  player.swing = 0.28;
+  const t = nearest(trees, 46), r = nearest(rocks, 46), b = nearest(bushes, 46);
+  const cands = [
+    t && { o: t, kind: 'wood', color: '#b08968' },
+    r && { o: r, kind: 'stone', color: '#adb5bd' },
+    b && b.berries > 0 && { o: b, kind: 'berry', color: '#e63946' },
+  ].filter(Boolean);
+  if (!cands.length) { say('Nothing to gather here. Stand close to a tree, rock or bush.'); return; }
+  cands.sort((a, z) => Math.hypot(a.o.x - player.x, a.o.y - player.y) - Math.hypot(z.o.x - player.x, z.o.y - player.y));
+  const c = cands[0];
+  inv[c.kind]++; stats.gathered++;
+  burst(c.o.x, c.o.y - 6, c.color, 7);
+  floatText(c.o.x, c.o.y - 26, '+1 ' + c.kind, '#ffe8a3');
+  if (c.kind === 'berry') { c.o.berries--; if (c.o.berries <= 0) c.o.regrow = 25; }
+  else {
+    c.o.hp--;
+    if (c.o.hp <= 0) {
+      burst(c.o.x, c.o.y, c.color, 16);
+      const list = c.kind === 'wood' ? trees : rocks;
+      list.splice(list.indexOf(c.o), 1);
+      inv[c.kind] += 2; stats.gathered += 2;
+      floatText(c.o.x, c.o.y - 40, (c.kind === 'wood' ? 'Tree felled! +2 wood' : 'Rock split! +2 stone'), '#ffd166');
+    }
+  }
+}
+function eatBerry() {
+  if (inv.berry <= 0) { say('No berries. Pick some from the red bushes.'); return; }
+  inv.berry--;
+  player.hunger = Math.min(player.maxHunger, player.hunger + 34);
+  floatText(player.x, player.y - 30, '+34 food', '#95d5b2');
+  burst(player.x, player.y - 8, '#e63946', 5);
+}
+function buildFire() {
+  if (inv.wood < 5 || inv.stone < 3) { say('A campfire needs 5 wood and 3 stone.'); return; }
+  inv.wood -= 5; inv.stone -= 3; stats.built++;
+  fires.push({ x: player.x + player.face * 34, y: player.y + 10, r: 16, fuel: 100, seed: rr(0, 9) });
+  say('Campfire built. Its light holds the gloomhounds back and mends you.');
+}
+function buildWall() {
+  if (inv.wood < 4) { say('A barricade needs 4 wood.'); return; }
+  inv.wood -= 4; stats.built++;
+  walls.push({ x: player.x + player.face * 40, y: player.y, w: 14, h: 64, hp: 60 });
+  say('Barricade up. Hounds must chew through it first.');
+}
+
+function darkness() {
+  // 0 at midday, 1 in deep night. Dawn near 0.22, dusk near 0.72.
+  const c = clock;
+  if (c < 0.20 || c > 0.80) return 1;
+  if (c < 0.30) return 1 - (c - 0.20) / 0.10;
+  if (c > 0.70) return (c - 0.70) / 0.10;
+  return 0;
+}
+function nearFire(x, y, pad) {
+  for (const f of fires) {
+    if (f.fuel > 0 && Math.hypot(f.x - x, f.y - y) < 150 + (pad || 0)) return f;
+  }
+  return null;
+}
+let spawnT = 0, prevDark = 0;
+function update(dt) {
+  if (state !== 'play') return;
+  clock += dt / DAY_LEN;
+  if (clock >= 1) {
+    clock -= 1; day++; stats.nights++;
+    say('Day ' + day + '. You survived the night. Gather and rebuild.');
+  }
+  const dark = darkness();
+  if (prevDark < 0.5 && dark >= 0.5) say('Night falls. Stay near firelight — the gloomhounds are coming.');
+  prevDark = dark;
+
+  let dx = 0, dy = 0;
+  if (keys['w'] || keys['arrowup']) dy -= 1;
+  if (keys['s'] || keys['arrowdown']) dy += 1;
+  if (keys['a'] || keys['arrowleft']) dx -= 1;
+  if (keys['d'] || keys['arrowright']) dx += 1;
+  if (dx || dy) {
+    const m = Math.hypot(dx, dy);
+    player.x += (dx / m) * player.speed * dt;
+    player.y += (dy / m) * player.speed * dt;
+    if (dx) player.face = dx > 0 ? 1 : -1;
+    player.hunger -= dt * 0.55;
+  }
+  player.x = Math.max(20, Math.min(WORLD_W - 20, player.x));
+  player.y = Math.max(20, Math.min(WORLD_H - 20, player.y));
+  player.hunger -= dt * 0.32;
+  if (player.hunger <= 0) {
+    player.hunger = 0;
+    player.hp -= dt * 2.2;
+    if (Math.random() < dt * 0.4) say('You are starving. Eat berries with F.');
+  }
+  const f = nearFire(player.x, player.y, 0);
+  if (f && player.hunger > 25 && player.hp < player.maxHp) {
+    player.hp = Math.min(player.maxHp, player.hp + dt * 2.4);
+  }
+  player.swing = Math.max(0, player.swing - dt);
+  player.hurt = Math.max(0, player.hurt - dt);
+  if (mouse.down) gather();
+
+  for (const b of bushes) {
+    if (b.regrow > 0) { b.regrow -= dt; if (b.regrow <= 0) b.berries = 3; }
+  }
+  for (const fire of fires) {
+    fire.fuel = Math.max(0, fire.fuel - dt * 0.55);
+    if (fire.fuel > 0 && Math.random() < dt * 14) {
+      parts.push({ x: fire.x + rr(-7, 7), y: fire.y - 6, vx: rr(-8, 8), vy: rr(-46, -24), life: rr(0.4, 0.9), color: '#ffb703', r: rr(2, 4) });
+    }
+  }
+
+  if (dark > 0.55) {
+    spawnT -= dt;
+    const want = 2 + Math.min(6, day);
+    if (spawnT <= 0 && hounds.length < want) {
+      spawnT = 2.6;
+      const a = rr(0, Math.PI * 2);
+      hounds.push({ x: player.x + Math.cos(a) * 520, y: player.y + Math.sin(a) * 380, hp: 30, bite: 0, seed: rr(0, 9) });
+    }
+  }
+  for (let i = hounds.length - 1; i >= 0; i--) {
+    const h = hounds[i];
+    let tx = player.x, ty = player.y;
+    const scared = nearFire(h.x, h.y, 30);
+    if (scared) { tx = h.x + (h.x - scared.x); ty = h.y + (h.y - scared.y); }
+    // Barricades block the way: a hound that touches one chews it instead.
+    let blocked = null;
+    for (const w of walls) {
+      if (Math.abs(h.x - w.x) < w.w / 2 + 16 && Math.abs(h.y - w.y) < w.h / 2 + 16) blocked = w;
+    }
+    h.bite -= dt;
+    if (blocked) {
+      if (h.bite <= 0) {
+        h.bite = 0.7; blocked.hp -= 9; shake = Math.max(shake, 2);
+        burst(blocked.x, blocked.y, '#b08968', 4);
+        if (blocked.hp <= 0) { walls.splice(walls.indexOf(blocked), 1); say('A barricade splinters apart!'); }
+      }
+      continue;
+    }
+    const d = Math.hypot(tx - h.x, ty - h.y) || 1;
+    const sp = scared ? 120 : 108;
+    h.x += ((tx - h.x) / d) * sp * dt;
+    h.y += ((ty - h.y) / d) * sp * dt;
+    if (!scared && Math.hypot(player.x - h.x, player.y - h.y) < 30 && h.bite <= 0) {
+      h.bite = 0.8;
+      player.hp -= 8; player.hurt = 0.35; shake = 5;
+      burst(player.x, player.y, '#e63946', 8);
+      say('A gloomhound bites you! Get to the firelight.');
+    }
+    if (dark < 0.25) { burst(h.x, h.y, '#6c757d', 10); hounds.splice(i, 1); }
+  }
+  if (player.hp <= 0) {
+    player.hp = 0;
+    state = 'over';
+  }
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 60 * dt; p.life -= dt;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    floats[i].y -= 26 * dt; floats[i].life -= dt;
+    if (floats[i].life <= 0) floats.splice(i, 1);
+  }
+  messageT = Math.max(0, messageT - dt);
+  shake = Math.max(0, shake - dt * 14);
+}
+
+function drawTree(t, sx, sy, time) {
+  ctx.fillStyle = '#6f4e37';
+  ctx.fillRect(sx - 3, sy - 4, 6, 14);
+  const sway = Math.sin(time * 1.3 + t.sway) * 1.6;
+  ctx.fillStyle = '#2d6a4f';
+  ctx.beginPath(); ctx.arc(sx + sway, sy - t.r - 6, t.r, 0, 7); ctx.fill();
+  ctx.fillStyle = '#40916c';
+  ctx.beginPath(); ctx.arc(sx - t.r * 0.4 + sway, sy - t.r - 12, t.r * 0.66, 0, 7); ctx.fill();
+  ctx.fillStyle = '#74c69d';
+  ctx.beginPath(); ctx.arc(sx + t.r * 0.35 + sway, sy - t.r - 16, t.r * 0.42, 0, 7); ctx.fill();
+}
+function drawRock(r, sx, sy) {
+  ctx.fillStyle = '#868e96';
+  ctx.beginPath();
+  ctx.moveTo(sx - r.r, sy + r.r * 0.5);
+  ctx.lineTo(sx - r.r * 0.4, sy - r.r * 0.7);
+  ctx.lineTo(sx + r.r * 0.5, sy - r.r * 0.45);
+  ctx.lineTo(sx + r.r, sy + r.r * 0.5);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#adb5bd';
+  ctx.beginPath();
+  ctx.moveTo(sx - r.r * 0.4, sy - r.r * 0.7);
+  ctx.lineTo(sx + r.r * 0.5, sy - r.r * 0.45);
+  ctx.lineTo(sx + r.r * 0.1, sy + r.r * 0.1);
+  ctx.closePath(); ctx.fill();
+}
+function drawBush(b, sx, sy) {
+  ctx.fillStyle = '#1b4332';
+  ctx.beginPath(); ctx.arc(sx, sy - 6, b.r, 0, 7); ctx.fill();
+  ctx.fillStyle = '#2d6a4f';
+  ctx.beginPath(); ctx.arc(sx - 5, sy - 11, b.r * 0.65, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e63946';
+  for (let i = 0; i < b.berries; i++) {
+    ctx.beginPath(); ctx.arc(sx - 7 + i * 7, sy - 12 + (i % 2) * 5, 3, 0, 7); ctx.fill();
+  }
+}
+function drawFire(f, sx, sy, time) {
+  ctx.fillStyle = '#495057';
+  ctx.beginPath(); ctx.arc(sx, sy + 6, 13, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#6f4e37'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(sx - 9, sy + 7); ctx.lineTo(sx + 9, sy + 3); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(sx - 8, sy + 3); ctx.lineTo(sx + 8, sy + 8); ctx.stroke();
+  if (f.fuel <= 0) return;
+  const fl = 1 + Math.sin(time * 11 + f.seed) * 0.16;
+  ctx.fillStyle = '#f77f00';
+  ctx.beginPath(); ctx.ellipse(sx, sy - 6, 8 * fl, 15 * fl, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fcbf49';
+  ctx.beginPath(); ctx.ellipse(sx, sy - 3, 5 * fl, 10 * fl, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffe8a3';
+  ctx.beginPath(); ctx.ellipse(sx, sy - 1, 2.6, 5.5 * fl, 0, 0, 7); ctx.fill();
+}
+function drawWall(w, sx, sy) {
+  ctx.fillStyle = '#8a5a33';
+  ctx.fillRect(sx - w.w / 2, sy - w.h / 2, w.w, w.h);
+  ctx.fillStyle = '#a9713f';
+  for (let y = -w.h / 2 + 4; y < w.h / 2; y += 12) ctx.fillRect(sx - w.w / 2 + 2, sy + y, w.w - 4, 6);
+  ctx.strokeStyle = '#5c3d21'; ctx.lineWidth = 2;
+  ctx.strokeRect(sx - w.w / 2, sy - w.h / 2, w.w, w.h);
+  if (w.hp < 30) {
+    ctx.strokeStyle = '#3d2812';
+    ctx.beginPath(); ctx.moveTo(sx - 5, sy - 20); ctx.lineTo(sx + 4, sy + 6); ctx.lineTo(sx - 3, sy + 22); ctx.stroke();
+  }
+}
+function drawHound(h, sx, sy, time) {
+  const bob = Math.sin(time * 9 + h.seed) * 2;
+  ctx.fillStyle = '#21222e';
+  ctx.beginPath(); ctx.ellipse(sx, sy + bob * 0.3, 17, 10, 0, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx + 14, sy - 4 + bob * 0.3, 8, 0, 7); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(sx + 9, sy - 10); ctx.lineTo(sx + 12, sy - 18); ctx.lineTo(sx + 15, sy - 10);
+  ctx.moveTo(sx + 16, sy - 10); ctx.lineTo(sx + 19, sy - 17); ctx.lineTo(sx + 21, sy - 9);
+  ctx.fill();
+  ctx.strokeStyle = '#21222e'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(sx - 16, sy - 2); ctx.quadraticCurveTo(sx - 26, sy - 10, sx - 22, sy + 4); ctx.stroke();
+  ctx.fillStyle = '#ffd60a';
+  ctx.beginPath(); ctx.arc(sx + 16, sy - 5 + bob * 0.3, 2, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx + 20, sy - 5 + bob * 0.3, 2, 0, 7); ctx.fill();
+}
+function drawPlayer(sx, sy, time) {
+  const bob = Math.sin(time * 7) * 1.2;
+  ctx.fillStyle = 'rgba(0,0,0,.25)';
+  ctx.beginPath(); ctx.ellipse(sx, sy + 15, 13, 4.5, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = player.hurt > 0 ? '#c1121f' : '#4361ee';
+  ctx.beginPath(); ctx.ellipse(sx, sy + 4 + bob * 0.4, 11, 13, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#f1c27d';
+  ctx.beginPath(); ctx.arc(sx, sy - 12 + bob * 0.4, 8, 0, 7); ctx.fill();
+  ctx.fillStyle = '#3a2e39';
+  ctx.beginPath(); ctx.arc(sx, sy - 15 + bob * 0.4, 8, Math.PI, 7); ctx.fill();
+  const sw = player.swing > 0 ? Math.sin((0.28 - player.swing) / 0.28 * Math.PI) * 0.9 : 0;
+  ctx.strokeStyle = '#8a5a33'; ctx.lineWidth = 3.5;
+  ctx.beginPath();
+  ctx.moveTo(sx + player.face * 9, sy + 2);
+  ctx.lineTo(sx + player.face * (16 + sw * 10), sy - 4 - sw * 8);
+  ctx.stroke();
+  ctx.fillStyle = '#adb5bd';
+  ctx.fillRect(sx + player.face * (16 + sw * 10) - 3, sy - 9 - sw * 8, 7, 5);
+}
+function bar(x, y, w, frac, color, label) {
+  ctx.fillStyle = 'rgba(10,12,20,.62)';
+  ctx.fillRect(x - 3, y - 3, w + 6, 17);
+  ctx.fillStyle = '#343a40';
+  ctx.fillRect(x, y, w, 11);
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, Math.max(0, Math.min(1, frac)) * w, 11);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 10px system-ui, sans-serif';
+  ctx.fillText(label, x + 4, y + 9.5);
+}
+function drawHUD() {
+  bar(16, 16, 170, player.hp / player.maxHp, '#e63946', 'HEALTH ' + Math.ceil(player.hp));
+  bar(16, 40, 170, player.hunger / player.maxHunger, '#f4a261', 'FOOD ' + Math.ceil(player.hunger));
+  ctx.fillStyle = 'rgba(10,12,20,.62)';
+  ctx.fillRect(13, 64, 196, 24);
+  ctx.fillStyle = '#ffe8a3';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.fillText('Wood ' + inv.wood + '   Stone ' + inv.stone + '   Berry ' + inv.berry, 20, 81);
+  // Day clock dial
+  const cx = W - 52, cy = 46;
+  ctx.fillStyle = 'rgba(10,12,20,.62)';
+  ctx.beginPath(); ctx.arc(cx, cy, 34, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#ffe8a3'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, cy, 30, 0, 7); ctx.stroke();
+  const a = clock * Math.PI * 2 - Math.PI / 2;
+  ctx.fillStyle = darkness() > 0.5 ? '#ced4da' : '#ffd60a';
+  ctx.beginPath(); ctx.arc(cx + Math.cos(a) * 21, cy + Math.sin(a) * 21, 6, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 12px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('DAY ' + day, cx, cy + 48);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(10,12,20,.55)';
+  ctx.fillRect(13, H - 30, 560, 20);
+  ctx.fillStyle = '#e9ecef';
+  ctx.font = '12px system-ui, sans-serif';
+  ctx.fillText('WASD move · Click/E gather · F eat berry · C campfire (5 wood 3 stone) · B barricade (4 wood)', 20, H - 16);
+  if (messageT > 0) {
+    ctx.fillStyle = 'rgba(10,12,20,.72)';
+    const tw = ctx.measureText(message).width + 28;
+    ctx.fillRect(W / 2 - tw / 2, 58, tw, 26);
+    ctx.fillStyle = '#ffe8a3';
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(message, W / 2, 76);
+    ctx.textAlign = 'left';
+  }
+}
+function draw(time) {
+  const c = cam();
+  ctx.save();
+  if (shake > 0) ctx.translate(rr(-shake, shake), rr(-shake, shake));
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#86b95e'); g.addColorStop(1, '#6da34c');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(255,255,255,.06)'; ctx.lineWidth = 1;
+  for (let x = -(c.x % 60); x < W; x += 60) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = -(c.y % 60); y < H; y += 60) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  for (const f of flowers) {
+    const sx = f.x - c.x, sy = f.y - c.y;
+    if (sx < -10 || sy < -10 || sx > W + 10 || sy > H + 10) continue;
+    ctx.fillStyle = f.c;
+    ctx.beginPath(); ctx.arc(sx, sy, 2.4, 0, 7); ctx.fill();
+  }
+  const things = [];
+  for (const t of trees) things.push({ y: t.y, fn: () => drawTree(t, t.x - c.x, t.y - c.y, time) });
+  for (const r of rocks) things.push({ y: r.y, fn: () => drawRock(r, r.x - c.x, r.y - c.y) });
+  for (const b of bushes) things.push({ y: b.y, fn: () => drawBush(b, b.x - c.x, b.y - c.y) });
+  for (const w of walls) things.push({ y: w.y + 20, fn: () => drawWall(w, w.x - c.x, w.y - c.y) });
+  for (const f of fires) things.push({ y: f.y + 6, fn: () => drawFire(f, f.x - c.x, f.y - c.y, time) });
+  for (const h of hounds) things.push({ y: h.y, fn: () => drawHound(h, h.x - c.x, h.y - c.y, time) });
+  things.push({ y: player.y + 8, fn: () => drawPlayer(player.x - c.x, player.y - c.y, time) });
+  things.sort((a, z) => a.y - z.y);
+  for (const t of things) t.fn();
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.life * 1.6));
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x - c.x, p.y - c.y, p.r, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  const dark = darkness();
+  if (dark > 0.02) {
+    const lg = ctx.createRadialGradient(player.x - c.x, player.y - c.y, 60, player.x - c.x, player.y - c.y, 330);
+    lg.addColorStop(0, 'rgba(8,10,28,' + (dark * 0.25) + ')');
+    lg.addColorStop(1, 'rgba(8,10,28,' + (dark * 0.88) + ')');
+    ctx.fillStyle = lg;
+    ctx.fillRect(0, 0, W, H);
+    for (const f of fires) {
+      if (f.fuel <= 0) continue;
+      const fg = ctx.createRadialGradient(f.x - c.x, f.y - c.y, 8, f.x - c.x, f.y - c.y, 165);
+      fg.addColorStop(0, 'rgba(255,183,3,' + (0.30 * dark) + ')');
+      fg.addColorStop(1, 'rgba(255,183,3,0)');
+      ctx.fillStyle = fg;
+      ctx.fillRect(f.x - c.x - 165, f.y - c.y - 165, 330, 330);
+    }
+  }
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  for (const fl of floats) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, fl.life));
+    ctx.fillStyle = fl.color;
+    ctx.fillText(fl.text, fl.x - c.x - 18, fl.y - c.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+  drawHUD();
+  if (state === 'title') {
+    ctx.fillStyle = 'rgba(8,10,20,.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffe8a3';
+    ctx.font = 'bold 52px Georgia, serif';
+    ctx.fillText('Emberfall Hollow', W / 2, 190);
+    ctx.fillStyle = '#f1fa8c';
+    ctx.font = '17px system-ui, sans-serif';
+    ctx.fillText('Gather by day. Build by dusk. Hold the firelight against the gloomhounds.', W / 2, 228);
+    ctx.fillStyle = '#e9ecef';
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText('WASD move · Click/E gather · F eat · C campfire · B barricade', W / 2, 262);
+    ctx.fillStyle = '#ffd60a';
+    ctx.font = 'bold 19px system-ui, sans-serif';
+    ctx.fillText('Click or press Enter to start', W / 2, 312);
+    ctx.textAlign = 'left';
+  }
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(20,4,8,.66)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff8fa3';
+    ctx.font = 'bold 46px Georgia, serif';
+    ctx.fillText('The hollow claims you', W / 2, 215);
+    ctx.fillStyle = '#e9ecef';
+    ctx.font = '17px system-ui, sans-serif';
+    ctx.fillText('Survived ' + stats.nights + ' night(s) · gathered ' + stats.gathered + ' · built ' + stats.built, W / 2, 255);
+    ctx.fillStyle = '#ffd60a';
+    ctx.font = 'bold 17px system-ui, sans-serif';
+    ctx.fillText('Press R to try again', W / 2, 295);
+    ctx.textAlign = 'left';
+  }
+}
+
+// Screenshot staging: ?scene=day|dusk|night arranges a real mid-game moment
+// (same code paths as play) so the handed-in screenshots show the game itself.
+function stageScene(name) {
+  state = 'play';
+  inv.wood = 9; inv.stone = 5; inv.berry = 4;
+  stats.gathered = 18; stats.built = 1;
+  player.hp = 86; player.hunger = 72;
+  if (name === 'day') {
+    clock = 0.42;
+    const t = nearest(trees, 900);
+    if (t) { player.x = t.x - 44; player.y = t.y + 18; }
+    say('Day 1: chop, mine and pick while the light lasts.');
+  } else if (name === 'dusk') {
+    clock = 0.68;
+    fires.push({ x: player.x + 40, y: player.y + 14, r: 16, fuel: 92, seed: 3 });
+    walls.push({ x: player.x - 70, y: player.y - 10, w: 14, h: 64, hp: 60 });
+    stats.built = 2;
+    say('Dusk: campfire lit, barricade up. Night is coming.');
+  } else if (name === 'night') {
+    clock = 0.90; day = 2; stats.nights = 1;
+    player.hp = 74; player.hunger = 58;
+    fires.push({ x: player.x + 42, y: player.y + 16, r: 16, fuel: 88, seed: 5 });
+    walls.push({ x: player.x - 86, y: player.y - 6, w: 14, h: 64, hp: 41 });
+    hounds.push({ x: player.x - 190, y: player.y - 60, hp: 30, bite: 0, seed: 1 });
+    hounds.push({ x: player.x + 230, y: player.y + 90, hp: 30, bite: 0, seed: 4 });
+    hounds.push({ x: player.x - 60, y: player.y + 190, hp: 30, bite: 0, seed: 7 });
+    say('Night 2: the gloomhounds circle the firelight.');
+  }
+}
+const scene = new URLSearchParams(location.search).get('scene');
+if (scene) stageScene(scene);
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw(now / 1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
